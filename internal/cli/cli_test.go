@@ -1,12 +1,17 @@
 package cli
 
 import (
+	"context"
 	"embed"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tristan578/taskboard/internal/db"
 	"github.com/Tristan578/taskboard/internal/models"
@@ -14,6 +19,86 @@ import (
 
 //go:embed agent-skills/*.md
 var testSkillsFS embed.FS
+
+// TestMain ensures all stale test processes are cleaned up after the suite
+// finishes, regardless of how tests exit (panic, timeout, etc.).
+func TestMain(m *testing.M) {
+	code := m.Run()
+	// Run cleanup with a hard deadline so it never blocks test exit.
+	done := make(chan struct{})
+	go func() {
+		killStaleTestProcesses()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+	}
+	os.Exit(code)
+}
+
+// listStaleTestPIDs returns PIDs of cli.test processes other than the current one.
+// All exec calls use a 5-second timeout to prevent hangs.
+func listStaleTestPIDs() []int {
+	self := os.Getpid()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var pids []int
+
+	switch runtime.GOOS {
+	case "windows":
+		out, err := exec.CommandContext(ctx, "tasklist",
+			"/FI", "IMAGENAME eq cli.test.exe", "/FO", "CSV", "/NH").Output()
+		if err != nil {
+			return nil
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.Contains(line, "No tasks") || strings.HasPrefix(line, "INFO:") {
+				continue
+			}
+			parts := strings.Split(line, ",")
+			if len(parts) < 2 {
+				continue
+			}
+			pidStr := strings.Trim(parts[1], "\" ")
+			pid, err := strconv.Atoi(pidStr)
+			if err != nil || pid == self {
+				continue
+			}
+			pids = append(pids, pid)
+		}
+	default:
+		out, err := exec.CommandContext(ctx, "pgrep", "-x", "cli.test").Output()
+		if err != nil {
+			return nil
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			pid, err := strconv.Atoi(strings.TrimSpace(line))
+			if err != nil || pid == self {
+				continue
+			}
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// killStaleTestProcesses finds and kills any lingering cli.test processes.
+func killStaleTestProcesses() {
+	for _, pid := range listStaleTestPIDs() {
+		if runtime.GOOS == "windows" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = exec.CommandContext(ctx, "taskkill", "/F", "/PID", strconv.Itoa(pid)).Run()
+			cancel()
+		} else {
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = p.Kill()
+			}
+		}
+	}
+}
 
 func TestCLI_Comprehensive(t *testing.T) {
 	tempDir, _ := os.MkdirTemp("", "cli-total")
@@ -376,7 +461,8 @@ func TestCLI_ClearConfirmYes(t *testing.T) {
 }
 
 func TestCLI_StartWithGitHubToken(t *testing.T) {
-	// Covers root.go:48-53 (start with GITHUB_TOKEN set)
+	// Covers the daemonize guard: in test mode, start (non-foreground)
+	// must return an error instead of spawning a real daemon process.
 	tempDir, _ := os.MkdirTemp("", "cli-startgh")
 	defer os.RemoveAll(tempDir)
 
@@ -398,8 +484,12 @@ func TestCLI_StartWithGitHubToken(t *testing.T) {
 	root.SetArgs([]string{"start", "--port", "3998"})
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
-	if err := root.Execute(); err != nil {
-		t.Fatalf("start with GITHUB_TOKEN failed: %v", err)
+	err := root.Execute()
+	if err == nil {
+		t.Fatal("expected daemonize to be disabled in test mode")
+	}
+	if !strings.Contains(err.Error(), "daemonize disabled in test mode") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -507,8 +597,13 @@ func TestCLI_StopRunningProcess(t *testing.T) {
 
 	dbPath = ""
 
-	// Start a long-running process we can signal
-	sleepCmd := exec.Command("timeout", "/t", "30", "/nobreak")
+	// Start a long-running process we can signal (cross-platform)
+	var sleepCmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		sleepCmd = exec.Command("timeout", "/t", "30", "/nobreak")
+	} else {
+		sleepCmd = exec.Command("sleep", "30")
+	}
 	if err := sleepCmd.Start(); err != nil {
 		t.Skipf("cannot start sleep process: %v", err)
 	}
@@ -590,11 +685,22 @@ func TestCLI_Execute_Exit(t *testing.T) {
 		Execute(testSkillsFS)
 		return
 	}
-	
+
 	cmd := exec.Command(os.Args[0], "-test.run=TestCLI_Execute_Exit")
 	cmd.Env = append(os.Environ(), "BE_EXIT=1")
 	err := cmd.Run()
 	if err == nil {
 		t.Fatal("expected process to exit with non-zero code")
+	}
+}
+
+func TestCLI_ZZ_NoLeakedProcesses(t *testing.T) {
+	// Hard gate: fail the suite if any cli.test processes leaked.
+	// Name starts with ZZ_ so it runs last alphabetically.
+	stale := listStaleTestPIDs()
+	if len(stale) > 0 {
+		// Kill them so they don't accumulate, then fail.
+		killStaleTestProcesses()
+		t.Fatalf("PROCESS LEAK: found %d stale cli.test process(es) with PIDs %v", len(stale), stale)
 	}
 }
