@@ -1,31 +1,32 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"net"
 	"net/http"
-	"os"
-	"os/exec"
-	"sync"
 	"time"
 
-	"github.com/creack/pty"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 	"github.com/gorilla/websocket"
 	"github.com/Tristan578/taskboard/internal/db"
+	"github.com/Tristan578/taskboard/internal/github"
 	"github.com/Tristan578/taskboard/internal/models"
 )
 
 type Server struct {
-	store  *db.Store
-	router chi.Router
+	store     *db.Store
+	router    chi.Router
+	startedAt time.Time
 }
 
 func New(store *db.Store, webFS fs.FS) *Server {
-	s := &Server{store: store}
+	s := &Server{store: store, startedAt: time.Now()}
 	s.setupRoutes(webFS)
 	return s
 }
@@ -36,7 +37,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ListenAndServe(port int) error {
 	addr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Taskboard running at http://localhost:%d\n", port)
+	slog.Info("server started", "port", port)
 	
 	srv := &http.Server{
 		Addr:         addr,
@@ -49,9 +50,53 @@ func (s *Server) ListenAndServe(port int) error {
 	return srv.ListenAndServe()
 }
 
+// responseRecorder wraps http.ResponseWriter to capture the status code.
+// It implements http.Hijacker by delegating to the underlying writer so that
+// WebSocket upgrades work transparently.
+type responseRecorder struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (rr *responseRecorder) WriteHeader(code int) {
+	rr.statusCode = code
+	rr.ResponseWriter.WriteHeader(code)
+}
+
+func (rr *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := rr.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, fmt.Errorf("underlying ResponseWriter does not support hijacking")
+}
+
+func (rr *responseRecorder) Flush() {
+	if fl, ok := rr.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+// requestLogger is middleware that logs each HTTP request with method, path,
+// status code, and duration.
+func requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rr := &responseRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+		next.ServeHTTP(rr, r)
+		// #nosec G706 -- slog uses structured key-value pairs, not format strings
+		slog.Info("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rr.statusCode,
+			"duration", time.Since(start).String(),
+		)
+	})
+}
+
 func (s *Server) setupRoutes(webFS fs.FS) {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	r.Use(requestLogger)
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"*"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
@@ -101,6 +146,8 @@ func (s *Server) setupRoutes(webFS fs.FS) {
 
 		r.Get("/board", s.getBoard)
 		r.Get("/terminal/ws", s.handleTerminalWS)
+		r.Get("/health", s.healthCheck)
+		r.Get("/sync/status", s.syncStatus)
 	})
 
 	if webFS != nil {
@@ -133,10 +180,10 @@ func decodeJSON(r *http.Request, v any) error {
 
 func parsePagination(r *http.Request) (limit, offset int) {
 	if v := r.URL.Query().Get("limit"); v != "" {
-		fmt.Sscanf(v, "%d", &limit)
+		_, _ = fmt.Sscanf(v, "%d", &limit)
 	}
 	if v := r.URL.Query().Get("offset"); v != "" {
-		fmt.Sscanf(v, "%d", &offset)
+		_, _ = fmt.Sscanf(v, "%d", &offset)
 	}
 	return
 }
@@ -682,72 +729,39 @@ var wsUpgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
-func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+func (s *Server) healthCheck(w http.ResponseWriter, r *http.Request) {
+	status := "ok"
+	code := http.StatusOK
+
+	if err := s.store.Ping(); err != nil {
+		status = "degraded"
+		code = http.StatusServiceUnavailable
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": status,
+		"uptime": time.Since(s.startedAt).String(),
+	})
+}
+
+func (s *Server) syncStatus(w http.ResponseWriter, r *http.Request) {
+	ss, err := s.store.GetSyncStatus()
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	defer conn.Close()
 
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
+	resp := map[string]any{
+		"pendingJobs": ss.PendingJobs,
+		"failedJobs":  ss.FailedJobs,
+		"lastSyncAt":  ss.LastSyncAt,
 	}
-	// #nosec G204 G702
-	cmd := exec.Command(shell)
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 
-	ptmx, err := pty.Start(cmd)
-	if err != nil {
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"error":"failed to start terminal"}`))
-		return
+	if rl := github.GetLastRateLimit(); rl != nil {
+		resp["rateLimit"] = rl
 	}
-	defer ptmx.Close()
 
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		})
-	}
-	defer cleanup()
-
-	// PTY → WebSocket
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := ptmx.Read(buf)
-			if err != nil {
-				_ = conn.Close()
-				return
-			}
-			if err := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); err != nil {
-				return
-			}
-		}
-	}()
-
-	// WebSocket → PTY
-	for {
-		msgType, msg, err := conn.ReadMessage()
-		if err != nil {
-			cleanup()
-			return
-		}
-
-		switch msgType {
-		case websocket.BinaryMessage:
-			_, _ = ptmx.Write(msg)
-		case websocket.TextMessage:
-			var ctrl struct {
-				Type string `json:"type"`
-				Cols uint16 `json:"cols"`
-				Rows uint16 `json:"rows"`
-			}
-			if json.Unmarshal(msg, &ctrl) == nil && ctrl.Type == "resize" {
-				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: ctrl.Cols, Rows: ctrl.Rows})
-			}
-		}
-	}
+	writeJSON(w, http.StatusOK, resp)
 }

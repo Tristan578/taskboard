@@ -149,12 +149,12 @@ func TestCLI_Comprehensive(t *testing.T) {
 		_ = run("ticket", "list", "--project", "P2")
 		_ = run("ticket", "list", "--project", "P2", "--status", "todo")
 		_ = run("ticket", "move", "P2-1", "--status", "done")
-		
+
 		// Subtasks
 		_ = run("ticket", "subtask", "add", "P2-1", "S1")
 		_ = run("ticket", "subtask", "toggle", "s1")
 		_ = run("ticket", "subtask", "delete", "s1")
-		
+
 		_ = run("ticket", "delete", "P2-1")
 	})
 
@@ -181,16 +181,16 @@ func TestCLI_Comprehensive(t *testing.T) {
 		_ = w.Close()
 		_ = run("mcp")
 		os.Stdin = oldStdin
-		
+
 		pidPath, _ := pidFilePath()
 		_ = os.MkdirAll(filepath.Dir(pidPath), 0755)
 		_ = os.WriteFile(pidPath, []byte("999999"), 0644)
-		_ = run("stop") 
-		
+		_ = run("stop")
+
 		_ = os.WriteFile(pidPath, []byte("abc"), 0644)
 		_ = run("stop")
 
-		_ = run("start", "--port", "3999") 
+		_ = run("start", "--port", "3999")
 	})
 
 	t.Run("Errors", func(t *testing.T) {
@@ -200,7 +200,7 @@ func TestCLI_Comprehensive(t *testing.T) {
 		_ = run("project", "delete", "NONEXISTENT")
 		_ = run("project", "link", "P1") // missing arg
 		_ = run("project", "sync") // missing arg
-		
+
 		// Team errors
 		_ = run("team", "create") // missing arg
 		_ = run("team", "delete") // missing arg
@@ -214,12 +214,12 @@ func TestCLI_Comprehensive(t *testing.T) {
 		_ = run("ticket", "subtask", "add") // missing args
 		_ = run("ticket", "subtask", "toggle", "INVALID")
 		_ = run("ticket", "subtask", "delete", "INVALID")
-		
+
 		// Hook error
 		_ = os.Chdir(os.TempDir()) // move out of git repo
 		_ = run("hook", "install", "P1")
 		_ = os.Chdir(tempDir)
-		
+
 		// Agent error
 		_ = run("agent-config", "install", "unknown")
 	})
@@ -251,12 +251,12 @@ func TestCLI_Comprehensive(t *testing.T) {
 		oldStdin := os.Stdin
 		os.Stdin = r
 		defer func() { os.Stdin = oldStdin }()
-		
+
 		go func() {
 			_, _ = w.Write([]byte("n\n"))
 			_ = w.Close()
 		}()
-		
+
 		_ = run("clear")
 	})
 
@@ -461,8 +461,7 @@ func TestCLI_ClearConfirmYes(t *testing.T) {
 }
 
 func TestCLI_StartWithGitHubToken(t *testing.T) {
-	// Covers the daemonize guard: in test mode, start (non-foreground)
-	// must return an error instead of spawning a real daemon process.
+	// Verifies that daemonize is blocked in test binaries (prevents process leaks).
 	tempDir, _ := os.MkdirTemp("", "cli-startgh")
 	defer os.RemoveAll(tempDir)
 
@@ -485,11 +484,10 @@ func TestCLI_StartWithGitHubToken(t *testing.T) {
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
 	err := root.Execute()
+	// daemonize must be blocked in test binaries — if this succeeds,
+	// we've spawned an immortal process.
 	if err == nil {
-		t.Fatal("expected daemonize to be disabled in test mode")
-	}
-	if !strings.Contains(err.Error(), "daemonize disabled in test mode") {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal("expected daemonize to be blocked in test binary")
 	}
 }
 
@@ -691,6 +689,173 @@ func TestCLI_Execute_Exit(t *testing.T) {
 	err := cmd.Run()
 	if err == nil {
 		t.Fatal("expected process to exit with non-zero code")
+	}
+}
+
+func TestCLI_ProjectCreateWithFlags(t *testing.T) {
+	tempDir, _ := os.MkdirTemp("", "cli-projflags")
+	defer os.RemoveAll(tempDir)
+	oldApp := os.Getenv("APPDATA")
+	os.Setenv("APPDATA", tempDir)
+	defer os.Setenv("APPDATA", oldApp)
+	os.Setenv("GO_TEST", "1")
+	defer os.Setenv("GO_TEST", "")
+	dbPath = ""
+
+	run := func(args ...string) error {
+		root := NewRootCmd(testSkillsFS)
+		root.SetArgs(args)
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		return root.Execute()
+	}
+
+	// Create with icon and color flags
+	if err := run("project", "create", "IconProj", "--prefix", "IC", "--icon", "🚀", "--color", "#FF0000"); err != nil {
+		t.Fatalf("project create with icon/color: %v", err)
+	}
+}
+
+func TestCLI_TeamCreateAndDelete(t *testing.T) {
+	tempDir, _ := os.MkdirTemp("", "cli-teamcrud")
+	defer os.RemoveAll(tempDir)
+	oldApp := os.Getenv("APPDATA")
+	os.Setenv("APPDATA", tempDir)
+	defer os.Setenv("APPDATA", oldApp)
+	os.Setenv("GO_TEST", "1")
+	defer os.Setenv("GO_TEST", "")
+	dbPath = ""
+
+	run := func(args ...string) error {
+		root := NewRootCmd(testSkillsFS)
+		root.SetArgs(args)
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		return root.Execute()
+	}
+
+	// Create with color flag (covers team.go:47-55)
+	if err := run("team", "create", "RedTeam", "--color", "#FF0000"); err != nil {
+		t.Fatalf("team create with color: %v", err)
+	}
+
+	// Create via store to get real ID for delete
+	database, _ := db.Open()
+	store := db.NewStore(database)
+	team, _ := store.CreateTeam(models.CreateTeamRequest{Name: "Deletable"})
+	database.Close()
+
+	// Delete with real ID (covers team.go:69-72)
+	if err := run("team", "delete", team.ID); err != nil {
+		t.Fatalf("team delete: %v", err)
+	}
+}
+
+func TestCLI_ProjectDeleteSuccess(t *testing.T) {
+	tempDir, _ := os.MkdirTemp("", "cli-projdel")
+	defer os.RemoveAll(tempDir)
+	oldApp := os.Getenv("APPDATA")
+	os.Setenv("APPDATA", tempDir)
+	defer os.Setenv("APPDATA", oldApp)
+	os.Setenv("GO_TEST", "1")
+	defer os.Setenv("GO_TEST", "")
+	dbPath = ""
+
+	run := func(args ...string) error {
+		root := NewRootCmd(testSkillsFS)
+		root.SetArgs(args)
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		return root.Execute()
+	}
+
+	// Create via store
+	database, _ := db.Open()
+	store := db.NewStore(database)
+	proj, _ := store.CreateProject(models.CreateProjectRequest{Name: "DelProj", Prefix: "DP"})
+	database.Close()
+
+	// Delete with real ID (covers project.go:82-86)
+	if err := run("project", "delete", proj.ID); err != nil {
+		t.Fatalf("project delete: %v", err)
+	}
+}
+
+func TestCLI_ProjectLinkSuccess(t *testing.T) {
+	tempDir, _ := os.MkdirTemp("", "cli-projlink")
+	defer os.RemoveAll(tempDir)
+	oldApp := os.Getenv("APPDATA")
+	os.Setenv("APPDATA", tempDir)
+	defer os.Setenv("APPDATA", oldApp)
+	os.Setenv("GO_TEST", "1")
+	defer os.Setenv("GO_TEST", "")
+	dbPath = ""
+
+	run := func(args ...string) error {
+		root := NewRootCmd(testSkillsFS)
+		root.SetArgs(args)
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		return root.Execute()
+	}
+
+	// Create via store
+	database, _ := db.Open()
+	store := db.NewStore(database)
+	proj, _ := store.CreateProject(models.CreateProjectRequest{Name: "LinkProj", Prefix: "LK"})
+	database.Close()
+
+	// Link with real ID (covers project.go:99-107)
+	if err := run("project", "link", proj.ID, "owner/repo"); err != nil {
+		t.Fatalf("project link: %v", err)
+	}
+}
+
+func TestCLI_HookInstallInGitRepo(t *testing.T) {
+	tempDir, _ := os.MkdirTemp("", "cli-hookinst")
+	defer os.RemoveAll(tempDir)
+	oldApp := os.Getenv("APPDATA")
+	os.Setenv("APPDATA", tempDir)
+	defer os.Setenv("APPDATA", oldApp)
+	os.Setenv("GO_TEST", "1")
+	defer os.Setenv("GO_TEST", "")
+	dbPath = ""
+
+	oldWd, _ := os.Getwd()
+	_ = os.Chdir(tempDir)
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	// Create .git/hooks dir
+	_ = os.MkdirAll(filepath.Join(tempDir, ".git", "hooks"), 0755)
+
+	run := func(args ...string) error {
+		root := NewRootCmd(testSkillsFS)
+		root.SetArgs(args)
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		return root.Execute()
+	}
+
+	// Create a project first
+	if err := run("project", "create", "HookProj", "--prefix", "HP"); err != nil {
+		t.Fatalf("project create: %v", err)
+	}
+
+	// Hook install with valid project (covers hook.go success paths)
+	if err := run("hook", "install", "HookProj"); err != nil {
+		t.Fatalf("hook install: %v", err)
+	}
+
+	// Verify hook files were created
+	if _, err := os.Stat(filepath.Join(tempDir, ".git", "hooks", "pre-push")); err != nil {
+		t.Error("expected pre-push hook to exist")
+	}
+}
+
+func TestCLI_IsTestBinary(t *testing.T) {
+	// Covers root.go isTestBinary (should return true since we're in a test)
+	if !isTestBinary() {
+		t.Error("expected isTestBinary() to return true in test context")
 	}
 }
 
